@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
+import 'dart:ui' show ImageFilter;
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:crop_your_image/crop_your_image.dart';
@@ -561,9 +562,13 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
       }
       final bytes = await file.readAsBytes();
       if (!mounted) return;
+      final clockAspectRatio = (MediaQuery.sizeOf(context).width - 48) / 190;
       final cropped = await showDialog<Uint8List>(
         context: context,
-        builder: (_) => _ClockImageCropDialog(imageBytes: bytes),
+        builder: (_) => _ClockImageCropDialog(
+          imageBytes: bytes,
+          aspectRatio: clockAspectRatio,
+        ),
       );
       if (cropped == null || !mounted) return;
       if (cropped.length > 3 * 1024 * 1024) {
@@ -1034,18 +1039,23 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
                   ],
                   if (showLiveClock) ...[
                     SizedBox(height: showGreeting ? 22 : 32),
-                    _ClockCard(
-                      time: _time,
-                      period: use24HourTime ? '' : _period,
-                      next: next,
-                      backgroundBytes: clockBackgroundBytes,
-                      nextText: next == null
-                          ? 'No alarms are set'
-                          : '${_alarmTime(next.time)}${use24HourTime ? '' : ' ${next.time.period.name.toUpperCase()}'}  ·  ${_untilText(next)}',
-                      showNextAlarm: showNextAlarm,
-                      zoneLabel: timeZone == 'UTC'
-                          ? 'UTC TIME'
-                          : 'AUTO · ${now.timeZoneName.toUpperCase()}',
+                    LayoutBuilder(
+                      builder: (context, constraints) => AspectRatio(
+                        aspectRatio: constraints.maxWidth / 190,
+                        child: _ClockCard(
+                          time: _time,
+                          period: use24HourTime ? '' : _period,
+                          next: next,
+                          backgroundBytes: clockBackgroundBytes,
+                          nextText: next == null
+                              ? 'No alarms are set'
+                              : '${_alarmTime(next.time)}${use24HourTime ? '' : ' ${next.time.period.name.toUpperCase()}'}  ·  ${_untilText(next)}',
+                          showNextAlarm: showNextAlarm,
+                          zoneLabel: timeZone == 'UTC'
+                              ? 'UTC TIME'
+                              : 'AUTO · ${now.timeZoneName.toUpperCase()}',
+                        ),
+                      ),
                     ),
                   ],
                   if (showDailyGoal) ...[
@@ -1473,9 +1483,13 @@ class _RingingScreenState extends State<_RingingScreen>
 }
 
 class _ClockImageCropDialog extends StatefulWidget {
-  const _ClockImageCropDialog({required this.imageBytes});
+  const _ClockImageCropDialog({
+    required this.imageBytes,
+    required this.aspectRatio,
+  });
 
   final Uint8List imageBytes;
+  final double aspectRatio;
 
   @override
   State<_ClockImageCropDialog> createState() => _ClockImageCropDialogState();
@@ -1507,7 +1521,7 @@ class _ClockImageCropDialogState extends State<_ClockImageCropDialog> {
         child: Column(
           children: [
             const Text(
-              'Move and zoom the picture to frame it for the clock.',
+              'Drag the corners to fit the live clock, then move the crop to frame the picture.',
               style: TextStyle(color: muted, fontSize: 12),
             ),
             const SizedBox(height: 12),
@@ -1517,9 +1531,7 @@ class _ClockImageCropDialogState extends State<_ClockImageCropDialog> {
                 child: Crop(
                   image: widget.imageBytes,
                   controller: controller,
-                  aspectRatio: 16 / 9,
-                  interactive: true,
-                  fixCropRect: true,
+                  aspectRatio: widget.aspectRatio,
                   baseColor: ink,
                   maskColor: Colors.black.withValues(alpha: .58),
                   progressIndicator: CircularProgressIndicator(color: accent),
@@ -1723,7 +1735,18 @@ class _ClockCard extends StatelessWidget {
         children: [
           if (backgroundBytes != null) ...[
             Positioned.fill(
-              child: Image.memory(backgroundBytes!, fit: BoxFit.cover),
+              child: ImageFiltered(
+                imageFilter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                child: Image.memory(backgroundBytes!, fit: BoxFit.cover),
+              ),
+            ),
+            Positioned.fill(
+              child: Image.memory(
+                backgroundBytes!,
+                fit: BoxFit.contain,
+                color: Colors.black.withValues(alpha: .22),
+                colorBlendMode: BlendMode.darken,
+              ),
             ),
             Positioned.fill(
               child: DecoratedBox(
@@ -1732,8 +1755,8 @@ class _ClockCard extends StatelessWidget {
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
                     colors: [
-                      Colors.black.withValues(alpha: .48),
-                      Colors.black.withValues(alpha: .66),
+                      Colors.black.withValues(alpha: .3),
+                      Colors.black.withValues(alpha: .52),
                     ],
                   ),
                 ),
@@ -1741,7 +1764,7 @@ class _ClockCard extends StatelessWidget {
             ),
           ],
           Padding(
-            padding: const EdgeInsets.fromLTRB(23, 24, 23, 19),
+            padding: const EdgeInsets.fromLTRB(23, 24, 23, 17),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -1759,24 +1782,6 @@ class _ClockCard extends StatelessWidget {
                       ),
                     ),
                     const Spacer(),
-                    Container(
-                      width: 7,
-                      height: 7,
-                      decoration: BoxDecoration(
-                        color: accent,
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Text(
-                      'LIVE',
-                      style: TextStyle(
-                        color: accent,
-                        fontSize: 10,
-                        letterSpacing: 1.3,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
                   ],
                 ),
                 const SizedBox(height: 16),
