@@ -1,8 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:audioplayers/audioplayers.dart';
+import 'package:crop_your_image/crop_your_image.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart' show HapticFeedback;
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:material_ui/material_ui.dart';
 
 void main() => runApp(const AlarmClockApp());
@@ -59,6 +63,22 @@ const appPalettes = <String, _AppPalette>{
     card: Color(0xFF251B31),
     field: Color(0xFF282330),
     border: Color(0xFF3D2D4A),
+  ),
+  'Pink': _AppPalette(
+    accent: Color(0xFFFF86B7),
+    background: Color(0xFF160D13),
+    panel: Color(0xFF241620),
+    card: Color(0xFF301B29),
+    field: Color(0xFF39212F),
+    border: Color(0xFF4A2D3B),
+  ),
+  'Brown': _AppPalette(
+    accent: Color(0xFFD6A56B),
+    background: Color(0xFF15110D),
+    panel: Color(0xFF211B15),
+    card: Color(0xFF2B2118),
+    field: Color(0xFF35281D),
+    border: Color(0xFF473626),
   ),
   'Red': _AppPalette(
     accent: Color(0xFFFF5D73),
@@ -144,6 +164,34 @@ class Alarm {
   bool enabled;
   String sound;
   Uint8List? customSoundBytes;
+
+  Map<String, Object?> toJson() => {
+    'hour': time.hour,
+    'minute': time.minute,
+    'label': label,
+    'days': days.toList()..sort(),
+    'enabled': enabled,
+    'sound': sound,
+    if (customSoundBytes != null)
+      'customSoundBytes': base64Encode(customSoundBytes!),
+  };
+
+  static Alarm fromJson(Map<String, dynamic> json) => Alarm(
+    time: TimeOfDay(
+      hour: (json['hour'] as num).toInt(),
+      minute: (json['minute'] as num).toInt(),
+    ),
+    label: json['label'] as String? ?? 'Alarm',
+    days: (json['days'] as List<dynamic>? ?? const [])
+        .map((day) => (day as num).toInt())
+        .where((day) => day >= 1 && day <= 7)
+        .toSet(),
+    enabled: json['enabled'] as bool? ?? true,
+    sound: json['sound'] as String? ?? 'Classic beeps',
+    customSoundBytes: json['customSoundBytes'] is String
+        ? base64Decode(json['customSoundBytes'] as String)
+        : null,
+  );
 }
 
 class AlarmHomePage extends StatefulWidget {
@@ -154,8 +202,15 @@ class AlarmHomePage extends StatefulWidget {
 }
 
 class _AlarmHomePageState extends State<AlarmHomePage> {
+  static const _storageKey = 'alarm_clock.secure_state.v1';
+  static const _secureStorage = FlutterSecureStorage();
+  Future<void> _saveQueue = Future<void>.value();
+  bool _storageErrorShown = false;
+  bool _storageReady = false;
+  bool _pendingSave = false;
   late DateTime now;
   late final Timer ticker;
+  Timer? vibrationTicker;
   late final AudioPlayer alarmPlayer;
   Alarm? ringingAlarm;
   Alarm? snoozedAlarm;
@@ -169,7 +224,19 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
   bool showSeconds = false;
   bool showNextAlarm = true;
   bool showAlarmDetails = true;
+  bool showLiveClock = true;
+  bool showGreeting = true;
+  bool showDailyGoal = true;
   String alarmDisplay = 'Full screen';
+  String defaultAlarmSound = 'Classic beeps';
+  String morningGreeting = 'Good morning,';
+  String afternoonGreeting = 'Good afternoon,';
+  String eveningGreeting = 'Good evening,';
+  String homeHeadline = 'make today yours.';
+  String dailyGoal = 'Take one small step toward something you care about.';
+  Uint8List? clockBackgroundBytes;
+  final Set<String> completedGoalDays = {};
+  final Map<String, Uint8List> customAlarmSounds = {};
   final List<Alarm> alarms = [
     Alarm(
       time: const TimeOfDay(hour: 6, minute: 30),
@@ -189,6 +256,7 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
     super.initState();
     alarmPlayer = AudioPlayer();
     now = _clockNow();
+    unawaited(_loadStoredData());
     ticker = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       final current = _clockNow();
@@ -200,8 +268,321 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
   @override
   void dispose() {
     ticker.cancel();
+    vibrationTicker?.cancel();
     unawaited(alarmPlayer.dispose());
     super.dispose();
+  }
+
+  Future<void> _loadStoredData() async {
+    try {
+      final encoded = await _secureStorage.read(key: _storageKey);
+      if (encoded == null || !mounted) return;
+      final stored = jsonDecode(encoded) as Map<String, dynamic>;
+      final settings = stored['settings'] as Map<String, dynamic>? ?? const {};
+      final loadedSounds = <String, Uint8List>{};
+      final rawSounds =
+          stored['customSounds'] as Map<String, dynamic>? ?? const {};
+      for (final entry in rawSounds.entries) {
+        if (entry.value is String) {
+          loadedSounds[entry.key] = base64Decode(entry.value as String);
+        }
+      }
+      final loadedAlarms = (stored['alarms'] as List<dynamic>? ?? const [])
+          .map((item) => Alarm.fromJson(item as Map<String, dynamic>))
+          .toList();
+      for (final alarm in loadedAlarms) {
+        alarm.customSoundBytes ??= loadedSounds[alarm.sound];
+        if (alarm.customSoundBytes == null &&
+            !alarmSoundAssets.containsKey(alarm.sound)) {
+          alarm.sound = 'Classic beeps';
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        if (stored['alarms'] is List) {
+          alarms
+            ..clear()
+            ..addAll(loadedAlarms);
+        }
+        customAlarmSounds
+          ..clear()
+          ..addAll(loadedSounds);
+        use24HourTime = settings['use24HourTime'] as bool? ?? use24HourTime;
+        vibrationEnabled =
+            settings['vibrationEnabled'] as bool? ?? vibrationEnabled;
+        final storedSnooze = (settings['snoozeMinutes'] as num?)?.toInt();
+        if ([5, 9, 10, 15, 20].contains(storedSnooze)) {
+          snoozeMinutes = storedSnooze!;
+        }
+        if (settings['timeZone'] == 'Auto' || settings['timeZone'] == 'UTC') {
+          timeZone = settings['timeZone'] as String;
+        }
+        accentName = appPalettes.containsKey(settings['accentName'])
+            ? settings['accentName'] as String
+            : accentName;
+        _appPalette.value = appPalettes[accentName]!;
+        showSeconds = settings['showSeconds'] as bool? ?? showSeconds;
+        showNextAlarm = settings['showNextAlarm'] as bool? ?? showNextAlarm;
+        showAlarmDetails =
+            settings['showAlarmDetails'] as bool? ?? showAlarmDetails;
+        showLiveClock = settings['showLiveClock'] as bool? ?? showLiveClock;
+        showGreeting = settings['showGreeting'] as bool? ?? showGreeting;
+        showDailyGoal = settings['showDailyGoal'] as bool? ?? showDailyGoal;
+        morningGreeting =
+            settings['morningGreeting'] as String? ?? morningGreeting;
+        afternoonGreeting =
+            settings['afternoonGreeting'] as String? ?? afternoonGreeting;
+        eveningGreeting =
+            settings['eveningGreeting'] as String? ?? eveningGreeting;
+        homeHeadline = settings['homeHeadline'] as String? ?? homeHeadline;
+        final storedBackground = settings['clockBackground'];
+        if (storedBackground is String) {
+          clockBackgroundBytes = base64Decode(storedBackground);
+        }
+        if (settings['alarmDisplay'] == 'Full screen' ||
+            settings['alarmDisplay'] == 'Heads-up notification') {
+          alarmDisplay = settings['alarmDisplay'] as String;
+        }
+        final storedDefaultSound = settings['defaultAlarmSound'];
+        if (storedDefaultSound is String &&
+            (alarmSoundAssets.containsKey(storedDefaultSound) ||
+                loadedSounds.containsKey(storedDefaultSound))) {
+          defaultAlarmSound = storedDefaultSound;
+        }
+        dailyGoal = settings['dailyGoal'] as String? ?? dailyGoal;
+        completedGoalDays
+          ..clear()
+          ..addAll(
+            (stored['completedGoalDays'] as List<dynamic>? ?? const [])
+                .whereType<String>(),
+          );
+        now = _clockNow();
+      });
+    } catch (_) {
+      // Keep the default alarms available if secure storage is unavailable.
+    } finally {
+      _storageReady = true;
+      if (mounted && _pendingSave) {
+        _pendingSave = false;
+        _saveStoredData();
+      }
+    }
+  }
+
+  void _saveStoredData() {
+    if (!_storageReady) {
+      _pendingSave = true;
+      return;
+    }
+    final snapshot = jsonEncode({
+      'settings': {
+        'use24HourTime': use24HourTime,
+        'vibrationEnabled': vibrationEnabled,
+        'snoozeMinutes': snoozeMinutes,
+        'timeZone': timeZone,
+        'accentName': accentName,
+        'showSeconds': showSeconds,
+        'showNextAlarm': showNextAlarm,
+        'showAlarmDetails': showAlarmDetails,
+        'showLiveClock': showLiveClock,
+        'showGreeting': showGreeting,
+        'showDailyGoal': showDailyGoal,
+        'morningGreeting': morningGreeting,
+        'afternoonGreeting': afternoonGreeting,
+        'eveningGreeting': eveningGreeting,
+        'homeHeadline': homeHeadline,
+        if (clockBackgroundBytes != null)
+          'clockBackground': base64Encode(clockBackgroundBytes!),
+        'alarmDisplay': alarmDisplay,
+        'defaultAlarmSound': defaultAlarmSound,
+        'dailyGoal': dailyGoal,
+      },
+      'alarms': alarms.map((alarm) => alarm.toJson()).toList(),
+      'completedGoalDays': completedGoalDays.toList(),
+      'customSounds': customAlarmSounds.map(
+        (name, bytes) => MapEntry(name, base64Encode(bytes)),
+      ),
+    });
+    _saveQueue = _saveQueue
+        .catchError((Object _) {})
+        .then((_) => _secureStorage.write(key: _storageKey, value: snapshot))
+        .catchError((Object _) {
+          if (mounted && !_storageErrorShown) {
+            _storageErrorShown = true;
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('Could not securely save alarms and settings.'),
+              ),
+            );
+          }
+        });
+  }
+
+  void _updateSetting(VoidCallback update) {
+    setState(update);
+    _saveStoredData();
+  }
+
+  void _setVibrationEnabled(bool value) {
+    _updateSetting(() => vibrationEnabled = value);
+    if (ringingAlarm == null) return;
+    if (value) {
+      _startAlarmVibration();
+    } else {
+      _stopAlarmVibration();
+    }
+  }
+
+  void _startAlarmVibration() {
+    _stopAlarmVibration();
+    if (!vibrationEnabled) return;
+    unawaited(_pulseAlarmVibration());
+    vibrationTicker = Timer.periodic(
+      const Duration(milliseconds: 1100),
+      (_) => unawaited(_pulseAlarmVibration()),
+    );
+  }
+
+  Future<void> _pulseAlarmVibration() async {
+    if (!mounted || ringingAlarm == null || !vibrationEnabled) return;
+    try {
+      await HapticFeedback.vibrate();
+    } catch (_) {
+      // Sound and alarm controls remain available if haptics are unsupported.
+    }
+  }
+
+  void _stopAlarmVibration() {
+    vibrationTicker?.cancel();
+    vibrationTicker = null;
+  }
+
+  Future<void> _confirmDeleteAlarm(Alarm alarm) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: panel,
+        title: const Text('Delete alarm?'),
+        content: Text('“${alarm.label}” will be removed.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) {
+      _updateSetting(() => alarms.remove(alarm));
+    }
+  }
+
+  String _dayKey(DateTime date) =>
+      '${date.year}-${_two(date.month)}-${_two(date.day)}';
+
+  bool get _goalCompletedToday => completedGoalDays.contains(_dayKey(now));
+
+  int get _goalStreak {
+    DateTime day = timeZone == 'UTC'
+        ? DateTime.utc(now.year, now.month, now.day)
+        : DateTime(now.year, now.month, now.day);
+    if (!completedGoalDays.contains(_dayKey(day))) {
+      day = timeZone == 'UTC'
+          ? DateTime.utc(day.year, day.month, day.day - 1)
+          : DateTime(day.year, day.month, day.day - 1);
+    }
+    var streak = 0;
+    while (completedGoalDays.contains(_dayKey(day))) {
+      streak++;
+      day = timeZone == 'UTC'
+          ? DateTime.utc(day.year, day.month, day.day - 1)
+          : DateTime(day.year, day.month, day.day - 1);
+    }
+    return streak;
+  }
+
+  Future<void> _editDailyGoal() async {
+    final controller = TextEditingController(text: dailyGoal);
+    final result = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: panel,
+        title: const Text('Set today’s goal'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLength: 100,
+          decoration: const InputDecoration(
+            hintText: 'One small thing you want to do today',
+          ),
+          onSubmitted: (value) => Navigator.of(dialogContext).pop(value),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(controller.text),
+            child: const Text('Save goal'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (result == null || !mounted) return;
+    final cleaned = result.trim();
+    if (cleaned.isEmpty) return;
+    _updateSetting(() => dailyGoal = cleaned);
+  }
+
+  void _toggleDailyGoal() {
+    final today = _dayKey(now);
+    _updateSetting(() {
+      if (!completedGoalDays.add(today)) completedGoalDays.remove(today);
+    });
+  }
+
+  Future<void> _pickClockBackground() async {
+    try {
+      final file = await FilePicker.pickFile(type: FileType.image);
+      if (file == null || !mounted) return;
+      final length = await file.length();
+      if (!mounted) return;
+      if (length != null && length > 3 * 1024 * 1024) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Choose an image under 3 MB.')),
+        );
+        return;
+      }
+      final bytes = await file.readAsBytes();
+      if (!mounted) return;
+      final cropped = await showDialog<Uint8List>(
+        context: context,
+        builder: (_) => _ClockImageCropDialog(imageBytes: bytes),
+      );
+      if (cropped == null || !mounted) return;
+      if (cropped.length > 3 * 1024 * 1024) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'The cropped image is over 3 MB. Choose a smaller crop.',
+            ),
+          ),
+        );
+        return;
+      }
+      _updateSetting(() => clockBackgroundBytes = cropped);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not open that image.')),
+      );
+    }
   }
 
   DateTime _minuteKey(DateTime date) => timeZone == 'UTC'
@@ -227,7 +608,10 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
           (alarm.days.isNotEmpty && !alarm.days.contains(current.weekday))) {
         continue;
       }
-      if (alarm.days.isEmpty) setState(() => alarm.enabled = false);
+      if (alarm.days.isEmpty) {
+        setState(() => alarm.enabled = false);
+        _saveStoredData();
+      }
       unawaited(_ringAlarm(alarm));
       return;
     }
@@ -240,15 +624,16 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
     await alarmPlayer.stop();
     await alarmPlayer.setReleaseMode(ReleaseMode.stop);
     await alarmPlayer.play(
-      customSoundBytes == null
-          ? AssetSource(alarmSoundAssets[sound]!)
-          : BytesSource(customSoundBytes),
+      customSoundBytes != null
+          ? BytesSource(customSoundBytes)
+          : AssetSource(alarmSoundAssets[sound]!),
     );
   }
 
   Future<void> _ringAlarm(Alarm alarm) async {
     if (!mounted || ringingAlarm != null) return;
     setState(() => ringingAlarm = alarm);
+    _startAlarmVibration();
     try {
       await alarmPlayer.setReleaseMode(ReleaseMode.loop);
       await alarmPlayer.play(
@@ -319,6 +704,7 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
   Future<void> _dismissAlarm() async {
     snoozedAlarm = null;
     snoozeUntil = null;
+    _stopAlarmVibration();
     if (mounted) setState(() => ringingAlarm = null);
     await alarmPlayer.stop();
     if (mounted) ScaffoldMessenger.of(context).hideCurrentMaterialBanner();
@@ -327,6 +713,7 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
   Future<void> _snoozeAlarm() async {
     snoozedAlarm = ringingAlarm;
     snoozeUntil = _clockNow().add(Duration(minutes: snoozeMinutes));
+    _stopAlarmVibration();
     if (mounted) setState(() => ringingAlarm = null);
     await alarmPlayer.stop();
     if (mounted) ScaffoldMessenger.of(context).hideCurrentMaterialBanner();
@@ -337,10 +724,10 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
       : '${_two(now.hour % 12 == 0 ? 12 : now.hour % 12)}:${_two(now.minute)}${showSeconds ? ':${_two(now.second)}' : ''}';
   String get _period => now.hour < 12 ? 'AM' : 'PM';
   String get _greeting => now.hour < 12
-      ? 'Good morning,'
+      ? morningGreeting
       : now.hour < 17
-      ? 'Good afternoon,'
-      : 'Good evening,';
+      ? afternoonGreeting
+      : eveningGreeting;
   String get _date =>
       '${_weekday(now.weekday)}, ${_month(now.month)} ${now.day}';
 
@@ -408,25 +795,59 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
         showSeconds: showSeconds,
         showNextAlarm: showNextAlarm,
         showAlarmDetails: showAlarmDetails,
+        showLiveClock: showLiveClock,
+        showGreeting: showGreeting,
+        showDailyGoal: showDailyGoal,
+        morningGreeting: morningGreeting,
+        afternoonGreeting: afternoonGreeting,
+        eveningGreeting: eveningGreeting,
+        homeHeadline: homeHeadline,
+        hasClockBackground: clockBackgroundBytes != null,
         alarmDisplay: alarmDisplay,
-        on24HourChanged: (value) => setState(() => use24HourTime = value),
-        onVibrationChanged: (value) => setState(() => vibrationEnabled = value),
-        onSnoozeChanged: (value) => setState(() => snoozeMinutes = value),
-        onTimeZoneChanged: (value) => setState(() {
+        defaultAlarmSound: defaultAlarmSound,
+        customAlarmSounds: customAlarmSounds,
+        on24HourChanged: (value) => _updateSetting(() => use24HourTime = value),
+        onVibrationChanged: _setVibrationEnabled,
+        onSnoozeChanged: (value) => _updateSetting(() => snoozeMinutes = value),
+        onTimeZoneChanged: (value) => _updateSetting(() {
           timeZone = value;
           now = _clockNow();
         }),
-        onAccentChanged: (value) => setState(() {
+        onAccentChanged: (value) => _updateSetting(() {
           accentName = value;
           _appPalette.value = appPalettes[value]!;
         }),
-        onShowSecondsChanged: (value) => setState(() => showSeconds = value),
+        onShowSecondsChanged: (value) =>
+            _updateSetting(() => showSeconds = value),
         onShowNextAlarmChanged: (value) =>
-            setState(() => showNextAlarm = value),
+            _updateSetting(() => showNextAlarm = value),
         onShowAlarmDetailsChanged: (value) =>
-            setState(() => showAlarmDetails = value),
-        onAlarmDisplayChanged: (value) => setState(() => alarmDisplay = value),
-        onTestSound: () => unawaited(_testAlarmSound()),
+            _updateSetting(() => showAlarmDetails = value),
+        onShowLiveClockChanged: (value) =>
+            _updateSetting(() => showLiveClock = value),
+        onShowGreetingChanged: (value) =>
+            _updateSetting(() => showGreeting = value),
+        onShowDailyGoalChanged: (value) =>
+            _updateSetting(() => showDailyGoal = value),
+        onHomeTextChanged: (morning, afternoon, evening, headline) =>
+            _updateSetting(() {
+              morningGreeting = morning;
+              afternoonGreeting = afternoon;
+              eveningGreeting = evening;
+              homeHeadline = headline;
+            }),
+        onPickClockBackground: _pickClockBackground,
+        onRemoveClockBackground: () =>
+            _updateSetting(() => clockBackgroundBytes = null),
+        onAlarmDisplayChanged: (value) =>
+            _updateSetting(() => alarmDisplay = value),
+        onDefaultAlarmSoundChanged: (value) =>
+            _updateSetting(() => defaultAlarmSound = value),
+        onAddCustomSound: (name, bytes) => _updateSetting(() {
+          customAlarmSounds[name] = bytes;
+          defaultAlarmSound = name;
+        }),
+        onTestSound: (sound, bytes) => unawaited(_testAlarmSound(sound, bytes)),
       ),
     );
     if (preview == true && mounted) await _previewAlarmDisplay();
@@ -493,6 +914,8 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
       builder: (_) => AlarmEditor(
         alarm: existing,
         use24HourTime: use24HourTime,
+        defaultSound: defaultAlarmSound,
+        customSounds: customAlarmSounds,
         onTestSound: (sound, bytes) => unawaited(_testAlarmSound(sound, bytes)),
       ),
     );
@@ -510,6 +933,7 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
       }
       alarms.sort((a, b) => _until(a).compareTo(_until(b)));
     });
+    _saveStoredData();
   }
 
   @override
@@ -592,33 +1016,48 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
                       ),
                     ],
                   ),
-                  const SizedBox(height: 32),
-                  Text(
-                    _greeting,
-                    style: const TextStyle(color: muted, fontSize: 16),
-                  ),
-                  const SizedBox(height: 4),
-                  const Text(
-                    'make today yours.',
-                    style: TextStyle(
-                      fontSize: 29,
-                      fontWeight: FontWeight.w600,
-                      letterSpacing: -0.8,
+                  if (showGreeting) ...[
+                    const SizedBox(height: 32),
+                    Text(
+                      _greeting,
+                      style: const TextStyle(color: muted, fontSize: 16),
                     ),
-                  ),
-                  const SizedBox(height: 22),
-                  _ClockCard(
-                    time: _time,
-                    period: use24HourTime ? '' : _period,
-                    next: next,
-                    nextText: next == null
-                        ? 'No alarms are set'
-                        : '${_alarmTime(next.time)}${use24HourTime ? '' : ' ${next.time.period.name.toUpperCase()}'}  ·  ${_untilText(next)}',
-                    showNextAlarm: showNextAlarm,
-                    zoneLabel: timeZone == 'UTC'
-                        ? 'UTC TIME'
-                        : 'AUTO · ${now.timeZoneName.toUpperCase()}',
-                  ),
+                    const SizedBox(height: 4),
+                    Text(
+                      homeHeadline,
+                      style: const TextStyle(
+                        fontSize: 29,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: -0.8,
+                      ),
+                    ),
+                  ],
+                  if (showLiveClock) ...[
+                    SizedBox(height: showGreeting ? 22 : 32),
+                    _ClockCard(
+                      time: _time,
+                      period: use24HourTime ? '' : _period,
+                      next: next,
+                      backgroundBytes: clockBackgroundBytes,
+                      nextText: next == null
+                          ? 'No alarms are set'
+                          : '${_alarmTime(next.time)}${use24HourTime ? '' : ' ${next.time.period.name.toUpperCase()}'}  ·  ${_untilText(next)}',
+                      showNextAlarm: showNextAlarm,
+                      zoneLabel: timeZone == 'UTC'
+                          ? 'UTC TIME'
+                          : 'AUTO · ${now.timeZoneName.toUpperCase()}',
+                    ),
+                  ],
+                  if (showDailyGoal) ...[
+                    SizedBox(height: showLiveClock ? 14 : 22),
+                    _DailyGoalCard(
+                      goal: dailyGoal,
+                      completed: _goalCompletedToday,
+                      streak: _goalStreak,
+                      onEdit: () => unawaited(_editDailyGoal()),
+                      onToggle: _toggleDailyGoal,
+                    ),
+                  ],
                   const SizedBox(height: 29),
                   Row(
                     children: [
@@ -675,9 +1114,9 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
                           soundText: alarm.sound,
                           showDetails: showAlarmDetails,
                           onToggle: (value) =>
-                              setState(() => alarm.enabled = value),
+                              _updateSetting(() => alarm.enabled = value),
                           onEdit: () => _addAlarm(existing: alarm),
-                          onDelete: () => setState(() => alarms.remove(alarm)),
+                          onDelete: () => unawaited(_confirmDeleteAlarm(alarm)),
                         ),
                       ),
                     ),
@@ -1033,6 +1472,219 @@ class _RingingScreenState extends State<_RingingScreen>
   }
 }
 
+class _ClockImageCropDialog extends StatefulWidget {
+  const _ClockImageCropDialog({required this.imageBytes});
+
+  final Uint8List imageBytes;
+
+  @override
+  State<_ClockImageCropDialog> createState() => _ClockImageCropDialogState();
+}
+
+class _ClockImageCropDialogState extends State<_ClockImageCropDialog> {
+  final CropController controller = CropController();
+  bool isReady = false;
+  bool isCropping = false;
+  String? errorText;
+
+  void _crop() {
+    setState(() {
+      isCropping = true;
+      errorText = null;
+    });
+    controller.crop();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = Theme.of(context).colorScheme.primary;
+    return AlertDialog(
+      backgroundColor: panel,
+      title: const Text('Crop clock background'),
+      content: SizedBox(
+        width: 560,
+        height: 350,
+        child: Column(
+          children: [
+            const Text(
+              'Move and zoom the picture to frame it for the clock.',
+              style: TextStyle(color: muted, fontSize: 12),
+            ),
+            const SizedBox(height: 12),
+            Expanded(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(14),
+                child: Crop(
+                  image: widget.imageBytes,
+                  controller: controller,
+                  aspectRatio: 16 / 9,
+                  interactive: true,
+                  fixCropRect: true,
+                  baseColor: ink,
+                  maskColor: Colors.black.withValues(alpha: .58),
+                  progressIndicator: CircularProgressIndicator(color: accent),
+                  onCropped: (result) {
+                    if (!mounted) return;
+                    if (result is CropSuccess) {
+                      Navigator.of(context).pop(result.croppedImage);
+                    } else if (result is CropFailure) {
+                      setState(() {
+                        isReady = true;
+                        isCropping = false;
+                        errorText = 'Could not crop this image. Try another.';
+                      });
+                    }
+                  },
+                  onStatusChanged: (status) {
+                    if (!mounted) return;
+                    setState(() {
+                      isReady = status == CropStatus.ready;
+                      isCropping = status == CropStatus.cropping;
+                    });
+                  },
+                ),
+              ),
+            ),
+            if (errorText != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                errorText!,
+                style: const TextStyle(color: Color(0xFFFF8A8A), fontSize: 12),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: isCropping ? null : () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton.icon(
+          onPressed: isReady && !isCropping ? _crop : null,
+          icon: isCropping
+              ? const SizedBox.square(
+                  dimension: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.crop_rounded, size: 18),
+          label: const Text('Use picture'),
+        ),
+      ],
+    );
+  }
+}
+
+class _DailyGoalCard extends StatelessWidget {
+  const _DailyGoalCard({
+    required this.goal,
+    required this.completed,
+    required this.streak,
+    required this.onEdit,
+    required this.onToggle,
+  });
+
+  final String goal;
+  final bool completed;
+  final int streak;
+  final VoidCallback onEdit;
+  final VoidCallback onToggle;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = _appPalette.value;
+    final accent = Theme.of(context).colorScheme.primary;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+      decoration: BoxDecoration(
+        color: palette.card,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: palette.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.flag_outlined, color: accent, size: 17),
+              const SizedBox(width: 7),
+              const Text(
+                'TODAY’S GOAL',
+                style: TextStyle(
+                  color: muted,
+                  fontSize: 10,
+                  letterSpacing: 1.2,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const Spacer(),
+              Icon(
+                Icons.local_fire_department_rounded,
+                color: streak > 0 ? accent : muted,
+                size: 16,
+              ),
+              const SizedBox(width: 3),
+              Text(
+                '$streak day streak',
+                style: TextStyle(
+                  color: streak > 0 ? accent : muted,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(
+                  goal,
+                  style: const TextStyle(
+                    fontSize: 15,
+                    height: 1.35,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Edit today’s goal',
+                onPressed: onEdit,
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.edit_outlined, size: 17),
+                color: muted,
+              ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              onPressed: onToggle,
+              icon: Icon(
+                completed
+                    ? Icons.check_circle_rounded
+                    : Icons.radio_button_unchecked_rounded,
+                size: 18,
+              ),
+              label: Text(completed ? 'Goal complete' : 'Mark goal complete'),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: completed ? accent : Colors.white,
+                side: BorderSide(
+                  color: completed
+                      ? accent.withValues(alpha: .5)
+                      : palette.border,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _ClockCard extends StatelessWidget {
   const _ClockCard({
     required this.time,
@@ -1041,6 +1693,7 @@ class _ClockCard extends StatelessWidget {
     required this.nextText,
     required this.showNextAlarm,
     required this.zoneLabel,
+    required this.backgroundBytes,
   });
   final String time;
   final String period;
@@ -1048,6 +1701,7 @@ class _ClockCard extends StatelessWidget {
   final String nextText;
   final bool showNextAlarm;
   final String zoneLabel;
+  final Uint8List? backgroundBytes;
 
   @override
   Widget build(BuildContext context) {
@@ -1055,7 +1709,7 @@ class _ClockCard extends StatelessWidget {
     final accent = Theme.of(context).colorScheme.primary;
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(23, 24, 23, 19),
+      clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(26),
         gradient: LinearGradient(
@@ -1065,104 +1719,133 @@ class _ClockCard extends StatelessWidget {
         ),
         border: Border.all(color: palette.border),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      child: Stack(
         children: [
-          Row(
-            children: [
-              Icon(Icons.access_time_rounded, color: accent, size: 16),
-              const SizedBox(width: 7),
-              Text(
-                zoneLabel,
-                style: const TextStyle(
-                  color: muted,
-                  fontSize: 10,
-                  letterSpacing: 1.5,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const Spacer(),
-              Container(
-                width: 7,
-                height: 7,
+          if (backgroundBytes != null) ...[
+            Positioned.fill(
+              child: Image.memory(backgroundBytes!, fit: BoxFit.cover),
+            ),
+            Positioned.fill(
+              child: DecoratedBox(
                 decoration: BoxDecoration(
-                  color: accent,
-                  shape: BoxShape.circle,
-                ),
-              ),
-              const SizedBox(width: 6),
-              Text(
-                'LIVE',
-                style: TextStyle(
-                  color: accent,
-                  fontSize: 10,
-                  letterSpacing: 1.3,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Text(
-                time,
-                style: const TextStyle(
-                  fontSize: 63,
-                  height: 1,
-                  letterSpacing: -3.5,
-                  fontWeight: FontWeight.w300,
-                  fontFeatures: [FontFeature.tabularFigures()],
-                ),
-              ),
-              if (period.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(left: 9, bottom: 8),
-                  child: Text(
-                    period,
-                    style: TextStyle(
-                      color: accent,
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
-                    ),
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Colors.black.withValues(alpha: .48),
+                      Colors.black.withValues(alpha: .66),
+                    ],
                   ),
                 ),
-            ],
-          ),
-          if (showNextAlarm) ...[
-            const SizedBox(height: 20),
-            Container(height: 1, color: Colors.white.withValues(alpha: .09)),
-            const SizedBox(height: 14),
-            Row(
-              children: [
-                const Icon(
-                  Icons.notifications_active_outlined,
-                  color: muted,
-                  size: 16,
-                ),
-                const SizedBox(width: 8),
-                const Text(
-                  'NEXT ALARM',
-                  style: TextStyle(
-                    color: muted,
-                    fontSize: 10,
-                    letterSpacing: 1.1,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const Spacer(),
-                Text(
-                  nextText,
-                  style: TextStyle(
-                    color: next == null ? muted : accent,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ],
+              ),
             ),
           ],
+          Padding(
+            padding: const EdgeInsets.fromLTRB(23, 24, 23, 19),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.access_time_rounded, color: accent, size: 16),
+                    const SizedBox(width: 7),
+                    Text(
+                      zoneLabel,
+                      style: const TextStyle(
+                        color: muted,
+                        fontSize: 10,
+                        letterSpacing: 1.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const Spacer(),
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: accent,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      'LIVE',
+                      style: TextStyle(
+                        color: accent,
+                        fontSize: 10,
+                        letterSpacing: 1.3,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Text(
+                      time,
+                      style: const TextStyle(
+                        fontSize: 63,
+                        height: 1,
+                        letterSpacing: -3.5,
+                        fontWeight: FontWeight.w300,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                    if (period.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 9, bottom: 8),
+                        child: Text(
+                          period,
+                          style: TextStyle(
+                            color: accent,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                if (showNextAlarm) ...[
+                  const SizedBox(height: 20),
+                  Container(
+                    height: 1,
+                    color: Colors.white.withValues(alpha: .09),
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      const Icon(
+                        Icons.notifications_active_outlined,
+                        color: muted,
+                        size: 16,
+                      ),
+                      const SizedBox(width: 8),
+                      const Text(
+                        'NEXT ALARM',
+                        style: TextStyle(
+                          color: muted,
+                          fontSize: 10,
+                          letterSpacing: 1.1,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const Spacer(),
+                      Text(
+                        nextText,
+                        style: TextStyle(
+                          color: next == null ? muted : accent,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
         ],
       ),
     );
@@ -1345,7 +2028,17 @@ class _SettingsPanel extends StatefulWidget {
     required this.showSeconds,
     required this.showNextAlarm,
     required this.showAlarmDetails,
+    required this.showLiveClock,
+    required this.showGreeting,
+    required this.showDailyGoal,
+    required this.morningGreeting,
+    required this.afternoonGreeting,
+    required this.eveningGreeting,
+    required this.homeHeadline,
+    required this.hasClockBackground,
     required this.alarmDisplay,
+    required this.defaultAlarmSound,
+    required this.customAlarmSounds,
     required this.on24HourChanged,
     required this.onVibrationChanged,
     required this.onSnoozeChanged,
@@ -1354,7 +2047,15 @@ class _SettingsPanel extends StatefulWidget {
     required this.onShowSecondsChanged,
     required this.onShowNextAlarmChanged,
     required this.onShowAlarmDetailsChanged,
+    required this.onShowLiveClockChanged,
+    required this.onShowGreetingChanged,
+    required this.onShowDailyGoalChanged,
+    required this.onHomeTextChanged,
+    required this.onPickClockBackground,
+    required this.onRemoveClockBackground,
     required this.onAlarmDisplayChanged,
+    required this.onDefaultAlarmSoundChanged,
+    required this.onAddCustomSound,
     required this.onTestSound,
   });
 
@@ -1366,7 +2067,17 @@ class _SettingsPanel extends StatefulWidget {
   final bool showSeconds;
   final bool showNextAlarm;
   final bool showAlarmDetails;
+  final bool showLiveClock;
+  final bool showGreeting;
+  final bool showDailyGoal;
+  final String morningGreeting;
+  final String afternoonGreeting;
+  final String eveningGreeting;
+  final String homeHeadline;
+  final bool hasClockBackground;
   final String alarmDisplay;
+  final String defaultAlarmSound;
+  final Map<String, Uint8List> customAlarmSounds;
   final ValueChanged<bool> on24HourChanged;
   final ValueChanged<bool> onVibrationChanged;
   final ValueChanged<int> onSnoozeChanged;
@@ -1375,8 +2086,22 @@ class _SettingsPanel extends StatefulWidget {
   final ValueChanged<bool> onShowSecondsChanged;
   final ValueChanged<bool> onShowNextAlarmChanged;
   final ValueChanged<bool> onShowAlarmDetailsChanged;
+  final ValueChanged<bool> onShowLiveClockChanged;
+  final ValueChanged<bool> onShowGreetingChanged;
+  final ValueChanged<bool> onShowDailyGoalChanged;
+  final void Function(
+    String morning,
+    String afternoon,
+    String evening,
+    String headline,
+  )
+  onHomeTextChanged;
+  final VoidCallback onPickClockBackground;
+  final VoidCallback onRemoveClockBackground;
   final ValueChanged<String> onAlarmDisplayChanged;
-  final VoidCallback onTestSound;
+  final ValueChanged<String> onDefaultAlarmSoundChanged;
+  final void Function(String name, Uint8List bytes) onAddCustomSound;
+  final void Function(String sound, Uint8List? bytes) onTestSound;
 
   @override
   State<_SettingsPanel> createState() => _SettingsPanelState();
@@ -1414,7 +2139,18 @@ class _SettingsPanelState extends State<_SettingsPanel> {
   late bool showSeconds;
   late bool showNextAlarm;
   late bool showAlarmDetails;
+  late bool showLiveClock;
+  late bool showGreeting;
+  late bool showDailyGoal;
   late String alarmDisplay;
+  late String defaultAlarmSound;
+  late String morningGreeting;
+  late String afternoonGreeting;
+  late String eveningGreeting;
+  late String homeHeadline;
+
+  Uint8List? get _selectedCustomSound =>
+      widget.customAlarmSounds[defaultAlarmSound];
 
   @override
   void initState() {
@@ -1427,7 +2163,121 @@ class _SettingsPanelState extends State<_SettingsPanel> {
     showSeconds = widget.showSeconds;
     showNextAlarm = widget.showNextAlarm;
     showAlarmDetails = widget.showAlarmDetails;
+    showLiveClock = widget.showLiveClock;
+    showGreeting = widget.showGreeting;
+    showDailyGoal = widget.showDailyGoal;
+    morningGreeting = widget.morningGreeting;
+    afternoonGreeting = widget.afternoonGreeting;
+    eveningGreeting = widget.eveningGreeting;
+    homeHeadline = widget.homeHeadline;
     alarmDisplay = widget.alarmDisplay;
+    defaultAlarmSound = widget.defaultAlarmSound;
+  }
+
+  Future<void> _editHomeText() async {
+    final morning = TextEditingController(text: morningGreeting);
+    final afternoon = TextEditingController(text: afternoonGreeting);
+    final evening = TextEditingController(text: eveningGreeting);
+    final headline = TextEditingController(text: homeHeadline);
+    final result = await showDialog<List<String>>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: panel,
+        scrollable: true,
+        title: const Text('Edit home screen text'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: morning,
+              maxLength: 60,
+              decoration: const InputDecoration(labelText: 'Morning greeting'),
+            ),
+            TextField(
+              controller: afternoon,
+              maxLength: 60,
+              decoration: const InputDecoration(
+                labelText: 'Afternoon greeting',
+              ),
+            ),
+            TextField(
+              controller: evening,
+              maxLength: 60,
+              decoration: const InputDecoration(labelText: 'Evening greeting'),
+            ),
+            TextField(
+              controller: headline,
+              maxLength: 80,
+              decoration: const InputDecoration(labelText: 'Headline'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop([
+              morning.text.trim(),
+              afternoon.text.trim(),
+              evening.text.trim(),
+              headline.text.trim(),
+            ]),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    morning.dispose();
+    afternoon.dispose();
+    evening.dispose();
+    headline.dispose();
+    if (result == null || !mounted) return;
+    setState(() {
+      morningGreeting = result[0];
+      afternoonGreeting = result[1];
+      eveningGreeting = result[2];
+      homeHeadline = result[3];
+    });
+    widget.onHomeTextChanged(
+      morningGreeting,
+      afternoonGreeting,
+      eveningGreeting,
+      homeHeadline,
+    );
+  }
+
+  Future<void> _addCustomSound() async {
+    try {
+      final file = await FilePicker.pickFile(type: FileType.audio);
+      if (file == null || !mounted) return;
+      final length = await file.length();
+      if (!mounted) return;
+      if (length != null && length > 20 * 1024 * 1024) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Choose an audio file under 20 MB.')),
+        );
+        return;
+      }
+      final bytes = await file.readAsBytes();
+      if (!mounted) return;
+      final baseName = file.name.trim().isEmpty ? 'Custom sound' : file.name;
+      var name = baseName;
+      var suffix = 2;
+      while (alarmSoundAssets.containsKey(name) ||
+          widget.customAlarmSounds.containsKey(name)) {
+        name = '$baseName ($suffix)';
+        suffix++;
+      }
+      setState(() => defaultAlarmSound = name);
+      widget.onAddCustomSound(name, bytes);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not open that audio file.')),
+      );
+    }
   }
 
   @override
@@ -1555,10 +2405,197 @@ class _SettingsPanelState extends State<_SettingsPanel> {
               ),
               Divider(height: 1, color: palette.border),
               const SizedBox(height: 10),
+              const _SettingHeading(
+                icon: Icons.dashboard_customize_outlined,
+                label: 'HOME SCREEN',
+              ),
+              SwitchListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 3),
+                title: const Text(
+                  'Live clock',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                ),
+                subtitle: const Text(
+                  'Show the current time and next alarm',
+                  style: TextStyle(color: muted, fontSize: 11),
+                ),
+                value: showLiveClock,
+                activeTrackColor: accent,
+                activeThumbColor: ink,
+                onChanged: (value) {
+                  setState(() => showLiveClock = value);
+                  widget.onShowLiveClockChanged(value);
+                },
+              ),
+              SwitchListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 3),
+                title: const Text(
+                  'Greeting',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                ),
+                subtitle: const Text(
+                  'Show the greeting and “make today yours” text',
+                  style: TextStyle(color: muted, fontSize: 11),
+                ),
+                value: showGreeting,
+                activeTrackColor: accent,
+                activeThumbColor: ink,
+                onChanged: (value) {
+                  setState(() => showGreeting = value);
+                  widget.onShowGreetingChanged(value);
+                },
+              ),
+              SwitchListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 3),
+                title: const Text(
+                  'Today’s Goal',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                ),
+                subtitle: const Text(
+                  'Show your daily goal and streak',
+                  style: TextStyle(color: muted, fontSize: 11),
+                ),
+                value: showDailyGoal,
+                activeTrackColor: accent,
+                activeThumbColor: ink,
+                onChanged: (value) {
+                  setState(() => showDailyGoal = value);
+                  widget.onShowDailyGoalChanged(value);
+                },
+              ),
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 3),
+                title: const Text(
+                  'Greeting and headline',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                ),
+                subtitle: Text(
+                  '$morningGreeting · $homeHeadline',
+                  style: const TextStyle(color: muted, fontSize: 11),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: TextButton.icon(
+                  onPressed: _editHomeText,
+                  icon: const Icon(Icons.edit_outlined, size: 16),
+                  label: const Text('Edit'),
+                ),
+              ),
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 3),
+                leading: Icon(
+                  Icons.wallpaper_outlined,
+                  color: accent,
+                  size: 20,
+                ),
+                title: const Text(
+                  'Live clock background',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                ),
+                subtitle: Text(
+                  widget.hasClockBackground
+                      ? 'Custom picture selected'
+                      : 'Use a picture behind the live clock',
+                  style: const TextStyle(color: muted, fontSize: 11),
+                ),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextButton.icon(
+                      onPressed: widget.onPickClockBackground,
+                      icon: const Icon(Icons.upload_file_rounded, size: 16),
+                      label: Text(widget.hasClockBackground ? 'Change' : 'Add'),
+                    ),
+                    if (widget.hasClockBackground)
+                      IconButton(
+                        tooltip: 'Remove clock background',
+                        onPressed: widget.onRemoveClockBackground,
+                        icon: const Icon(Icons.close_rounded, size: 18),
+                      ),
+                  ],
+                ),
+              ),
+              Divider(height: 1, color: palette.border),
+              const SizedBox(height: 10),
               _SettingHeading(
                 icon: Icons.alarm_rounded,
                 label: 'ALARM DISPLAY',
               ),
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 3),
+                leading: Icon(
+                  Icons.music_note_rounded,
+                  color: accent,
+                  size: 20,
+                ),
+                title: const Text(
+                  'Default alarm sound',
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                ),
+                subtitle: const Text(
+                  'Used when you create a new alarm',
+                  style: TextStyle(color: muted, fontSize: 11),
+                ),
+                trailing: DropdownButton<String>(
+                  value: defaultAlarmSound,
+                  dropdownColor: palette.field,
+                  underline: const SizedBox.shrink(),
+                  style: TextStyle(
+                    color: accent,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                  items:
+                      [
+                            ...alarmSoundAssets.keys,
+                            ...widget.customAlarmSounds.keys,
+                          ]
+                          .map(
+                            (name) => DropdownMenuItem(
+                              value: name,
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  maxWidth: 145,
+                                ),
+                                child: Text(
+                                  name,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ),
+                          )
+                          .toList(),
+                  onChanged: (value) {
+                    if (value == null) return;
+                    setState(() => defaultAlarmSound = value);
+                    widget.onDefaultAlarmSoundChanged(value);
+                  },
+                ),
+              ),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: () => widget.onTestSound(
+                    defaultAlarmSound,
+                    _selectedCustomSound,
+                  ),
+                  icon: const Icon(Icons.volume_up_rounded, size: 18),
+                  label: const Text('Test default alarm sound'),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _addCustomSound,
+                      icon: const Icon(Icons.upload_file_rounded, size: 18),
+                      label: const Text('Add sound'),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
               ListTile(
                 contentPadding: const EdgeInsets.symmetric(horizontal: 3),
                 title: const Text(
@@ -1735,7 +2772,7 @@ class _SettingsPanelState extends State<_SettingsPanel> {
                   style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
                 ),
                 subtitle: const Text(
-                  'Requires native vibration support',
+                  'Pulse while an alarm is ringing on supported devices',
                   style: TextStyle(color: muted, fontSize: 11),
                 ),
                 value: vibrationEnabled,
@@ -1745,15 +2782,6 @@ class _SettingsPanelState extends State<_SettingsPanel> {
                   setState(() => vibrationEnabled = value);
                   widget.onVibrationChanged(value);
                 },
-              ),
-              const SizedBox(height: 9),
-              SizedBox(
-                width: double.infinity,
-                child: OutlinedButton.icon(
-                  onPressed: widget.onTestSound,
-                  icon: const Icon(Icons.volume_up_rounded, size: 18),
-                  label: const Text('Test alarm sound'),
-                ),
               ),
               const SizedBox(height: 8),
               const Center(
@@ -1776,10 +2804,14 @@ class AlarmEditor extends StatefulWidget {
     super.key,
     this.alarm,
     required this.use24HourTime,
+    required this.defaultSound,
+    required this.customSounds,
     required this.onTestSound,
   });
   final Alarm? alarm;
   final bool use24HourTime;
+  final String defaultSound;
+  final Map<String, Uint8List> customSounds;
   final void Function(String sound, Uint8List? customSoundBytes) onTestSound;
 
   @override
@@ -1801,8 +2833,9 @@ class _AlarmEditorState extends State<AlarmEditor> {
     days = Set.of(widget.alarm?.days ?? {});
     label = TextEditingController(text: widget.alarm?.label ?? 'Wake up');
     enabled = widget.alarm?.enabled ?? true;
-    sound = widget.alarm?.sound ?? 'Classic beeps';
-    customSoundBytes = widget.alarm?.customSoundBytes;
+    sound = widget.alarm?.sound ?? widget.defaultSound;
+    customSoundBytes =
+        widget.alarm?.customSoundBytes ?? widget.customSounds[sound];
   }
 
   @override
@@ -2056,8 +3089,14 @@ class _AlarmEditorState extends State<AlarmEditor> {
                             items:
                                 [
                                       ...alarmSoundAssets.keys,
+                                      ...widget.customSounds.keys,
                                       if (customSoundBytes != null &&
-                                          !alarmSoundAssets.containsKey(sound))
+                                          !alarmSoundAssets.containsKey(
+                                            sound,
+                                          ) &&
+                                          !widget.customSounds.containsKey(
+                                            sound,
+                                          ))
                                         sound,
                                     ]
                                     .map(
@@ -2071,7 +3110,7 @@ class _AlarmEditorState extends State<AlarmEditor> {
                               if (value != null) {
                                 setState(() {
                                   sound = value;
-                                  customSoundBytes = null;
+                                  customSoundBytes = widget.customSounds[value];
                                 });
                               }
                             },
